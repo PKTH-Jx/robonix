@@ -8,7 +8,7 @@
 +                        scale=th.linalg.vector_norm(collision_mesh.scaled_transform[:3, :3], dim=0).numpy(),
                      )
                      obstacles["mesh"].append(m)
- 
+
          world = lazy.curobo.geom.types.WorldConfig(**obstacles)
          world = world.get_collision_check_world()
 -        self.mg[CuRoboEmbodimentSelection.DEFAULT].update_world(world)
@@ -17,6 +17,6 @@
 +        next(generators).update_world(world)
 +        for generator in generators:
 +            generator.graph_planner.reset_buffer()
- 
+
      def check_collisions(
          self,

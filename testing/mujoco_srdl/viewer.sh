@@ -13,6 +13,7 @@ repo="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
 deployment="${MUJOCO_DEPLOYMENT:-$(dirname -- "$repo")/mujoco-ranger-piper}"
 cd "$deployment"
 source ./lab-env.sh
+source "$repo/testing/mujoco_srdl/bridge.sh"
 
 export DISPLAY=:0
 export MUJOCO_DEMO_XAUTHORITY
@@ -22,7 +23,7 @@ MUJOCO_DEMO_XAUTHORITY="$(ps -u "$(id -u)" -o args= | awk -v display="$DISPLAY" 
     }
 ')"
 if [[ ! -r "$MUJOCO_DEMO_XAUTHORITY" ]]; then
-    echo "Log in to the robonix-vm desktop before starting the Viewer." >&2
+    echo "Log in to the desktop of the VM running MuJoCo before starting the Viewer." >&2
     exit 1
 fi
 export XAUTHORITY="$MUJOCO_DEMO_XAUTHORITY"
@@ -60,8 +61,7 @@ YAML
 fi
 
 for _ in $(seq 1 100); do
-    if curl -fsS --max-time 2 http://127.0.0.1:8766/health 2>/dev/null \
-        | python3 -c 'import json, sys; h = json.load(sys.stdin); sys.exit(not (h.get("backend") == "native" and h.get("runtimeConnected") and h.get("environment") == sys.argv[1] and h["frames"]["state"] > 0))' "$SIM_ENVIRONMENT" 2>/dev/null; then
+    if bridge_ready 2>/dev/null; then
         if window="$(xwininfo -root -tree 2>/dev/null | grep -F '"MuJoCo : ')"; then
             printf '%s\n' "$window"
             echo "MuJoCo Viewer is ready on the VM desktop."

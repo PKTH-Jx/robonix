@@ -23,6 +23,7 @@ elif (( $# != 3 )); then
 fi
 cd "$deployment"
 source ./lab-env.sh
+source "$here/bridge.sh"
 compose=(docker compose -f sim/compose.yaml -f sim/compose.vm-native.yaml)
 if ss -ltn | grep -E ':(50051|50061|50062|50091)[[:space:]]'; then
     echo "Stop the existing Robonix deployment before starting the SRDL test." >&2
@@ -56,13 +57,12 @@ trap 'exit 143' TERM
 
 echo "Artifacts at $run"
 if [[ "$(docker inspect "$ROBONIX_SIM_CONTAINER" -f '{{.State.Running}}' 2>/dev/null || true)" != true ]]; then
-    "${compose[@]}" up -d --no-build >"$run/bridge.log" 2>&1
     started_bridge=true
+    "${compose[@]}" up -d --no-build bridge >"$run/bridge.log" 2>&1
 fi
 ready=false
 for _ in $(seq 1 100); do
-    if curl -fsS --max-time 2 http://127.0.0.1:8766/health 2>/dev/null \
-        | python3 -c 'import json, sys; h = json.load(sys.stdin); sys.exit(not (h.get("backend") == "native" and h.get("runtimeConnected") and h.get("environment") == sys.argv[1] and h["frames"]["state"] > 0))' "$SIM_ENVIRONMENT" 2>/dev/null; then
+    if bridge_ready 2>/dev/null; then
         ready=true
         break
     fi
@@ -99,23 +99,20 @@ if [[ -n "$summarize" ]]; then
 fi
 
 python3 - "$manifest" "$rules" "$summarize" <<'PY'
-import re
 import sys
 from pathlib import Path
 
-source = Path("robonix_srdl_manifest.yaml").read_text()
-replacement = sys.argv[2]
-if sys.argv[3]:
-    replacement += """
-    sentinel_strategies:
-      Summarize:
-        api_base: "${SENTINEL_SUMMARIZE_BASE_URL}"
-        model: "${SENTINEL_SUMMARIZE_MODEL}"
-        api_key: "${SENTINEL_SUMMARIZE_API_KEY}" """
-updated, count = re.subn(r"(?m)^(\s+sentinel_rules: ).+$", lambda match: match[1] + replacement, source)
-if count != 1:
-    raise RuntimeError("The MuJoCo manifest must declare one sentinel_rules file")
-Path(sys.argv[1]).write_text(updated)
+import yaml
+
+manifest = yaml.safe_load(Path("robonix_srdl_manifest.yaml").read_text())
+executor = manifest["system"]["executor"]
+executor["sentinel_rules"] = sys.argv[2]
+executor["sentinel_strategies"] = {"Summarize": {
+    "api_base": "${SENTINEL_SUMMARIZE_BASE_URL}",
+    "model": "${SENTINEL_SUMMARIZE_MODEL}",
+    "api_key": "${SENTINEL_SUMMARIZE_API_KEY}",
+}} if sys.argv[3] else {}
+Path(sys.argv[1]).write_text(yaml.safe_dump(manifest, sort_keys=False))
 PY
 timeout --kill-after=30s 240s rbnx boot -f "$manifest" --no-update-check --log-dir "$run/components" --verbose \
     >"$run/boot.log" 2>&1 &

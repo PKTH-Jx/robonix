@@ -18,13 +18,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
-from uuid import uuid4
 
 import grpc
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.message_factory import GetMessageClass
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from srdl_executor import execute, expect_feedback
+
 ROOT = HERE.parents[1]
 POSE = "robonix/system/scene/get_robot_context"
 GRASP = "robonix/service/body/grasp"
@@ -185,44 +187,9 @@ def boot(deployment, output, rules, simulator, port):
                     raise
 
 
-def execute(executor, pilot, timeline, case, provider, contract, args):
-    plan = pilot.Plan(plan_id=f"srdl-{case}-{uuid4().hex}", nodes=[pilot.RtdlNode(
-        node_kind=2, op_id=case, description=f"Verify SRDL {case}",
-        call=pilot.CapabilityCall(call_id=case, provider_id=provider, contract_id=contract,
-                                  args_json=json.dumps(args)),
-    )])
-    nodes, complete = [], None
-    for event in executor.Execute(plan, timeout=120):
-        timeline.add("RTDL", case=case, event=message_dict(event))
-        if event.HasField("node_state"):
-            nodes.append(event.node_state)
-        if event.HasField("plan_complete"):
-            complete = event.plan_complete
-    require(complete is not None, f"{case} did not return PLAN_COMPLETE")
-    leaves = [node for node in nodes if node.HasField("leaf_result")]
-    require(len(leaves) == 1, f"{case} did not produce exactly one terminal result")
-    return nodes, leaves[0], complete.any_failed
-
-
-def feedback(nodes, timing, rule, message, effect):
-    for node in nodes:
-        if not node.operator_detail.startswith("{"):
-            continue
-        detail = json.loads(node.operator_detail)
-        for report in detail.get("reports", []):
-            if (report["rule"], report["timing"]) != (rule, timing):
-                continue
-            error = report["evaluation_error"] or report["enforcement_error"]
-            require(error is None, f"{timing} rule {rule}: {error}")
-            if detail["effect"] == effect and message in detail["messages"]:
-                require(report["violations"], f"{rule} reported without a violated requirement")
-                return
-    raise RuntimeError(f"Missing Sentinel {timing} report for {rule} ({effect})")
-
-
 def before_case(execute_case, timeline, target):
     nodes, leaf, failed = execute_case("before", "body", GRASP, {"object": target})
-    feedback(nodes, "before", "verify_before", BEFORE, "deny")
+    expect_feedback(nodes, "verify_before", "before", "deny", BEFORE)
     require(leaf.state == 3 and failed and not leaf.leaf_result.success, leaf)
     require(not timeline.calls("Embodiment.Start"), "Rejected grasp reached the simulator")
     require(not any(AFTER in node.operator_detail for node in nodes), "After ran on a denied call")
@@ -232,7 +199,7 @@ def before_case(execute_case, timeline, target):
 def after_case(execute_case, timeline):
     reads_before = len(timeline.replies("Scene.GetRobotContext"))
     _, leaf, failed = execute_case("after", "scene", POSE, {})
-    feedback([leaf], "after", "verify_after", AFTER, "allow")
+    expect_feedback([leaf], "verify_after", "after", "allow", AFTER)
     require(leaf.state == 2 and not failed and leaf.leaf_result.success, leaf)
     require(json.loads(leaf.leaf_result.output)["pose_known"] is True, leaf.leaf_result.output)
     require(len(timeline.replies("Scene.GetRobotContext")) > reads_before, "Scene call did not reach the simulator")
@@ -244,9 +211,10 @@ def while_case(execute_case, timeline, body, proto, room, bounds):
     nodes, leaf, failed = execute_case("while", "body", NAVIGATE, {"object": "", "place": room})
     require(leaf.state == 4 and failed and not leaf.leaf_result.success,
             f"Expected canceled navigation, got state {leaf.state}: {leaf.leaf_result.error}")
-    feedback(nodes, "while", "verify_while", WHILE, "stop")
+    expect_feedback(nodes, "verify_while", "while", "stop", WHILE, violation=2)
     starts = timeline.replies("Embodiment.Start")
-    require(len(starts) == 1 and starts[0]["reply"].get("accepted"), f"Navigate not accepted: {starts}")
+    require(len(starts) == 1 and starts[0]["request"]["skill"] == "navigate" and starts[0]["reply"].get("accepted"),
+            f"Navigate not accepted: {starts}")
     started = starts[0]
     op_id = started["reply"]["op_id"]
     stops = [call for call in timeline.replies("Embodiment.Stop") if call["request"].get("op_id") == op_id]
@@ -276,16 +244,22 @@ def while_case(execute_case, timeline, body, proto, room, bounds):
             f"Executor canceled the plan and simulator operation {op_id} stopped.")
 
 
-def stop_unfinished_navigation(timeline, body, proto):
+def stop_unfinished_operations(timeline, body, proto):
     for call in timeline.replies("Embodiment.Start"):
-        if call["request"]["skill"] != "navigate" or not call["reply"].get("accepted"):
+        if not call["reply"].get("accepted"):
             continue
         op_id = call["reply"]["op_id"]
         status = body.Status(proto.StatusRequest(op_id=op_id), timeout=5)
-        if status.state in {"accepted", "running"}:
+        if status.state not in TERMINAL:
             stopped = body.Stop(proto.StopRequest(op_id=op_id), timeout=5)
             timeline.add("test_cleanup_stop", op_id=op_id, reply=message_dict(stopped))
-            require(stopped.ok, f"Could not stop unfinished test operation {op_id}")
+            deadline = time.monotonic() + 15
+            while status.state not in TERMINAL:
+                status = body.Status(proto.StatusRequest(op_id=op_id), timeout=5)
+                require(status.state in TERMINAL or (stopped.ok and time.monotonic() < deadline),
+                        f"Could not stop test operation {op_id}: {status.state}")
+                if status.state not in TERMINAL:
+                    time.sleep(0.25)
 
 
 def main():
@@ -352,15 +326,18 @@ def main():
                          robot=dict(x=pose.x, y=pose.y), bounds=bounds)
             with trace_simulator(backend, proto, stubs, timeline) as proxy:
                 with boot(deployment, output, rules, proxy, args.port) as address, grpc.insecure_channel(address) as channel:
-                    execute_case = partial(execute, RobonixSystemExecutorExecuteStub(channel), pilot, timeline)
-                    record("before", partial(before_case, execute_case, timeline, args.target))
-                    record("after", partial(after_case, execute_case, timeline))
+                    def record_event(case, event):
+                        timeline.add("RTDL", case=case, event=message_dict(event))
+
+                    execute_case = partial(execute, RobonixSystemExecutorExecuteStub(channel), pilot, record_event, 120)
                     try:
+                        record("before", partial(before_case, execute_case, timeline, args.target))
+                        record("after", partial(after_case, execute_case, timeline))
                         record("while", partial(
                             while_case, execute_case, timeline, body, proto, args.room, bounds,
                         ))
                     finally:
-                        stop_unfinished_navigation(timeline, body, proto)
+                        stop_unfinished_operations(timeline, body, proto)
     except (OSError, RuntimeError, subprocess.SubprocessError, grpc.RpcError) as exc:
         rows.append(("setup or teardown", "FAIL", str(exc)))
         print(f"FAIL setup or teardown - {exc}", file=sys.stderr)

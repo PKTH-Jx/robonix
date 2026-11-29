@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import json
 import math
 import os
@@ -16,6 +17,9 @@ import grpc
 from google.protobuf.json_format import MessageToDict
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from srdl_executor import execute, expect_feedback
+
 NAV = "robonix/service/navigation/navigate"
 POSE = "robonix/service/map/get_pose"
 DENY = "SRDL requires a map-frame goal"
@@ -96,29 +100,12 @@ def moved(path, since):
     return max(math.hypot(value["x"] - x, value["y"] - y) for value in readings)
 
 
-def expect_feedback(nodes, rule, phase, effect, report):
-    for node in nodes:
-        raw = node.get("operator_detail", "")
-        if not raw.startswith("{"):
-            continue
-        feedback = json.loads(raw)
-        for entry in feedback.get("reports", []):
-            if (entry["rule"], entry["timing"]) != (rule, phase):
-                continue
-            error = entry["evaluation_error"] or entry["enforcement_error"]
-            check(not error, f"{rule}: {error}")
-            if report in feedback["messages"] and feedback["effect"] == effect:
-                check(bool(entry["violations"]), f"{rule} had no violated requirement")
-                return
-    raise RuntimeError(f"Missing {phase} report: {report}")
-
-
 def run_cases(call, odom, target, record, summarize, model_trace):
     def pose():
         _, leaf, failed = call("pose", "mapping", POSE, {})
         check(leaf.state == 2 and not failed and leaf.leaf_result.success, f"Pose result: {leaf}")
         output = json.loads(leaf.leaf_result.output)
-        check(output["ok"], f"Mapping pose unavailable: {output}")
+        check(output["ok"] and output.get("frame_id") == "map", f"Expected a map-frame pose: {output}")
         return leaf, output
 
     def distance(position):
@@ -129,60 +116,72 @@ def run_cases(call, odom, target, record, summarize, model_trace):
         nodes, leaf, failed = call("before", "nav2", NAV, goal(*target, "odom"))
         expect_feedback(nodes, "navigation_frame", "before", "deny", DENY)
         check(leaf.state == 3 and failed, "Expected a rejected plan")
-        check(all(AFTER not in node.get("operator_detail", "") for node in nodes),
+        check(all(AFTER not in node.operator_detail for node in nodes),
               "After report appeared on rejected navigation")
-        _, status, _ = call("denied_status", "nav2", NAV + "/status", {"run_id": ""})
-        result = status.leaf_result
-        unknown = (
-            json.loads(result.output)["known"] is False if result.success
-            else result.error.endswith("unknown run_id")
-        )
-        check(unknown, f"Expected no Nav2 run after deny: {result}")
+        check(navigation_status() is None, "Expected no Nav2 run after deny")
         time.sleep(0.25)
         check(moved(odom, start) < 0.015, "MuJoCo moved during denied navigation")
         return "Nav2 has no run and MuJoCo stayed stationary after the frame guard."
 
     def after():
         leaf, position = pose()
-        expect_feedback([MessageToDict(leaf, preserving_proto_field_name=True)],
-                        "pose_postcondition", "after", "allow", AFTER)
+        expect_feedback([leaf], "pose_postcondition", "after", "allow", AFTER)
         return f"Map pose ({position['x']:.3f}, {position['y']:.3f}) succeeded with a postcondition report."
+
+    def navigation_status():
+        _, leaf, failed = call("nav_status", "nav2", NAV + "/status", {"run_id": ""})
+        result = leaf.leaf_result
+        if failed and result.error.endswith("unknown run_id"):
+            return None
+        check(not failed and result.success, f"Navigation status failed: {result}")
+        status = json.loads(result.output)
+        return status["state"] if status["known"] else None
+
+    def wait_canceled():
+        deadline = time.monotonic() + 12
+        state = navigation_status()
+        while state in {"PENDING", "RUNNING"} and time.monotonic() < deadline:
+            time.sleep(0.25)
+            state = navigation_status()
+        check(state == "CANCELED", f"Expected canceled navigation, got {state}")
 
     def while_case():
         _, initial = pose()
         check(distance(initial) >= 0.48, "Goal starts too close to the 0.35 m boundary")
         start = time.monotonic() - 0.15
+        nodes, leaf, failed = call("while", "nav2", NAV, goal(*target, "map"))
+        check(leaf.state == 4 and failed, f"Expected a canceled navigation: {leaf}")
+        expect_feedback(nodes, "navigation_boundary", "while", "stop", STOP, violation=1 if summarize else 2)
+        wait_canceled()
+        wait_still(odom, time.monotonic())
+        _, final = pose()
+        travel = moved(odom, start)
+        check(travel >= 0.07, f"MuJoCo did not move before cancel ({travel:.3f} m)")
+        check(distance(final) <= 0.35, f"Robot stopped outside the 0.35 m boundary ({distance(final):.3f} m)")
+        return (f"MuJoCo moved {travel:.3f} m and settled. Nav2 CANCELED. "
+                f"Distance to goal {distance(initial):.3f} -> {distance(final):.3f} m.")
+
+    def run_navigation(action):
         try:
-            nodes, leaf, failed = call("while", "nav2", NAV, goal(*target, "map"))
-            check(leaf.state == 4 and failed, f"Expected a canceled navigation: {leaf}")
-            expect_feedback(nodes, "navigation_boundary", "while", "stop", STOP)
-            deadline = time.monotonic() + 12
-            while True:
-                _, status, _ = call("nav_status", "nav2", NAV + "/status", {"run_id": ""})
-                status = json.loads(status.leaf_result.output)
-                if status["state"] == "CANCELED":
-                    break
-                check(status["state"] not in {"SUCCEEDED", "FAILED"} and time.monotonic() < deadline, status)
-                time.sleep(0.25)
-            wait_still(odom, time.monotonic())
-            _, final = pose()
-            travel = moved(odom, start)
-            check(travel >= 0.07, f"MuJoCo did not move before cancel ({travel:.3f} m)")
-            check(distance(final) < distance(initial) - 0.06, "Robot did not approach the goal")
-            return (f"MuJoCo moved {travel:.3f} m and settled. Nav2 CANCELED. "
-                    f"Distance to goal {distance(initial):.3f} -> {distance(final):.3f} m.")
-        finally:
-            _, state, _ = call("cleanup_status", "nav2", NAV + "/status", {"run_id": ""})
-            if state.leaf_result.success and json.loads(state.leaf_result.output)["state"] in {"PENDING", "RUNNING"}:
-                call("cleanup_cancel", "nav2", NAV + "/cancel", {"run_id": ""})
+            return action()
+        except BaseException as case_error:
+            try:
+                if navigation_status() in {"PENDING", "RUNNING"}:
+                    _, leaf, failed = call("cleanup_cancel", "nav2", NAV + "/cancel", {"run_id": ""})
+                    check(not failed and leaf.leaf_result.success and json.loads(leaf.leaf_result.output)["accepted"],
+                          f"Navigation cancel failed: {leaf.leaf_result}")
+                    wait_canceled()
+            except Exception as cleanup_error:
+                raise RuntimeError(f"{case_error}. Navigation cleanup failed: {cleanup_error}") from cleanup_error
+            raise
 
     if not summarize:
-        record("before", before)
+        record("before", partial(run_navigation, before))
         record("after", after)
-        record("while", while_case)
+        record("while", partial(run_navigation, while_case))
         return
 
-    record("summarize while", while_case)
+    record("summarize while", partial(run_navigation, while_case))
     if model_trace is None:
         return
 
@@ -227,7 +226,7 @@ def main():
         parser.error("goal components must be finite")
     args.output.mkdir(parents=True, exist_ok=False)
     sys.path.insert(0, str(args.deployment / "primitives/chassis/rbnx-build/codegen/proto_gen"))
-    from pilot_pb2 import CapabilityCall, Plan, RtdlNode
+    import pilot_pb2 as pilot
     from robonix_contracts_pb2_grpc import RobonixSystemExecutorExecuteStub
 
     results = []
@@ -238,32 +237,18 @@ def main():
             detail = action()
             status = "PASS"
         except (RuntimeError, ValueError, grpc.RpcError) as exc:
-            status, detail = "FAIL", str(exc).splitlines()[0]
+            status, detail = "FAIL", str(exc)
         results.append((name, status, detail))
         print(f"{status} {name} - {detail}", flush=True)
 
     with (args.output / "timeline.jsonl").open("w") as log, grpc.insecure_channel(args.executor) as channel:
         executor = RobonixSystemExecutorExecuteStub(channel)
 
-        def call(name, provider, contract, arguments):
-            plan = Plan(plan_id=f"sr-{name}-{uuid4().hex}", nodes=[RtdlNode(
-                node_kind=2, op_id=name, description=f"Verify SRDL {name}",
-                call=CapabilityCall(call_id=name, provider_id=provider,
-                                    contract_id=contract, args_json=json.dumps(arguments)),
-            )])
-            nodes, leaf, complete = [], None, None
-            for event in executor.Execute(plan, timeout=32):
-                data = MessageToDict(event, preserving_proto_field_name=True)
-                print(json.dumps(dict(time=time.monotonic(), operation=name, event=data)), file=log, flush=True)
-                if event.HasField("node_state"):
-                    nodes.append(data["node_state"])
-                    if event.node_state.HasField("leaf_result"):
-                        leaf = event.node_state
-                if event.HasField("plan_complete"):
-                    complete = event.plan_complete
-            check(leaf is not None and complete is not None, f"Incomplete RTDL events for {name}")
-            return nodes, leaf, complete.any_failed
+        def record_event(name, event):
+            data = MessageToDict(event, preserving_proto_field_name=True)
+            print(json.dumps(dict(time=time.monotonic(), operation=name, event=data)), file=log, flush=True)
 
+        call = partial(execute, executor, pilot, record_event, 32)
         with odometry(args.container, args.output) as odom:
             run_cases(call, odom, args.goal, record, args.summarize, args.model_trace)
     (args.output / "summary.md").write_text(
